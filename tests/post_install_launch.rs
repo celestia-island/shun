@@ -10,7 +10,11 @@
 //! spaces, quotes or `$(…)` proves it was passed as data rather than
 //! re-parsed as a command line.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+// `Path` only appears inside the unix-gated handoff test and its waiter.
+#[cfg(unix)]
+use std::path::Path;
 
 use shun::config::{
     InstallConfig, PostInstallLaunchConfig, PostInstallLaunchPolicy, ShunConfig, TargetConfig,
@@ -149,7 +153,11 @@ fn the_done_page_refuses_an_escaping_declaration_at_startup() {
     let dir = tempfile::tempdir().unwrap();
     let install_dir = dir.path().join("app");
     std::fs::create_dir_all(&install_dir).unwrap();
-    std::fs::write(install_dir.join("shun-demo.exe"), b"MZ").unwrap();
+    // The shortcut pass runs BEFORE the launch stage and validates the
+    // product's convention main exe (no main-exe declared), so a finished
+    // install here carries it — otherwise the done page would die in the
+    // Shortcuts stage and the refusal under test would never classify.
+    std::fs::write(install_dir.join("ShunDemo-Test-Handoff.exe"), b"MZ").unwrap();
 
     // Both hostile shapes reach the same startup guard.
     for exe in ["../outside/provision", "/usr/bin/env"] {
@@ -454,9 +462,11 @@ fn a_missing_companion_classifies_as_missing_executable() {
     let install_dir = dir.path().join("app");
     std::fs::create_dir_all(&install_dir).unwrap();
     // The app entry point EXISTS (the app launch succeeds and stays out
-    // of the way); the companion was not delivered.
+    // of the way); the companion was not delivered. The convention main
+    // exe also satisfies the shortcut pass, which validates it before the
+    // launch stage is ever reached.
     std::fs::create_dir_all(install_dir.join("bin")).unwrap();
-    std::fs::write(install_dir.join("bin").join("shun-demo.exe"), b"MZ").unwrap();
+    std::fs::write(install_dir.join("ShunDemo-Test-Handoff.exe"), b"MZ").unwrap();
 
     let config = config_with(Some(declared(
         "bin/provision.exe",
