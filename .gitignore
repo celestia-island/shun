@@ -38,3 +38,5 @@ shell/gen/
 
 # staged demo application binaries (built by scripts/stage-demo-payload.sh)
 /examples/demo_payload/bin/
+# mimosa security-scan state
+.mimosa/
