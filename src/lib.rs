@@ -48,11 +48,11 @@ pub mod help;
 // probing, and conventional install-root candidates.
 pub mod fs_probe;
 pub mod msix;
-#[cfg(feature = "online")]
 pub mod payload;
 // The stamp container: generic shells made product-specific by appended
-// data (see the module docs). Shares the payload pipeline's packing, so
-// it rides the same feature gate.
+// data (see the module docs). It packs through the always-compiled
+// payload pipeline, but its shells are only assembled by the online
+// build flow — so the module itself stays behind the gate.
 #[cfg(feature = "online")]
 pub mod stamp;
 // The online payload source rides the optional `ureq` dependency; without

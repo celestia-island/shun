@@ -754,7 +754,9 @@ mod path_anchor_tests {
     }
 }
 
-#[cfg(test)]
+// The executable-bit tests are entirely unix-shaped (chmod modes); on
+// Windows the module would otherwise carry a dead `use super::*`.
+#[cfg(all(test, unix))]
 mod executable_mode_tests {
     use super::*;
 
@@ -763,7 +765,6 @@ mod executable_mode_tests {
     /// a program the delivery itself put there and can start. Data files
     /// (no execute bit) stay plain, and a setuid/setgid/sticky source
     /// never reproduces them.
-    #[cfg(unix)]
     #[test]
     fn a_packed_executable_stays_executable_after_extraction() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
