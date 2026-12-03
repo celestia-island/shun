@@ -23,3 +23,7 @@ minimumReleaseAgeExclude:
   # release-age window, so the lockfile needs the explicit exemption or
   # the release lane's pnpm install rejects it.
   - '@celestia-island/hikari@0.55.399'
+  # 0.55.530 same-day pickup (2026-12-03): the input theme-switch
+  # black-text fix (hikari#1695, shipped in #1697) — this shell's HkInput
+  # autofill surface rides it. Prune once >24h old.
+  - '@celestia-island/hikari@0.55.530'
