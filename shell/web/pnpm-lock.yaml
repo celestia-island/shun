@@ -10,7 +10,7 @@ importers:
     dependencies:
       '@celestia-island/hikari':
         specifier: ^0.55.499
-        version: 0.55.499(@types/three@0.185.4)(three@0.185.1)(vue@3.5.42(typescript@7.0.2))
+        version: 0.55.530(@types/three@0.185.4)(three@0.185.1)(vue@3.5.42(typescript@7.0.2))
       '@tauri-apps/api':
         specifier: ^2
         version: 2.12.4
@@ -218,8 +218,8 @@ packages:
   '@bytecodealliance/preview2-shim@0.31.1':
     resolution: {integrity: sha512-uDVB/IhExDW70TquqVx2l2Q5uwwpH7r5M2ltYccux+0YxXBm4TvqyNHTyYxcoLBsoAar28o7uZSj7GOKVx9uvA==}
 
-  '@celestia-island/hikari@0.55.499':
-    resolution: {integrity: sha512-x8cfShm9W6GE0MgwNCIYloxnBXQU3UJxNDv6NOix4BzQUII7tpvioYSg/pdh/W7620tTkcJgXA9yi49ht89tkw==}
+  '@celestia-island/hikari@0.55.530':
+    resolution: {integrity: sha512-3GjjKthbNJP50vlucU4hZwp2x5JZadfxi/VHWKRMe6yPTje59FRQoXh0/JAoajqfEpJ/f21qCXwGlzAMYigdZA==}
     peerDependencies:
       '@types/three': ^0.185
       pinia: ^3
@@ -1167,7 +1167,7 @@ snapshots:
     dependencies:
       '@bytecodealliance/jco-node-fs': 0.3.2
 
-  '@celestia-island/hikari@0.55.499(@types/three@0.185.4)(three@0.185.1)(vue@3.5.42(typescript@7.0.2))':
+  '@celestia-island/hikari@0.55.530(@types/three@0.185.4)(three@0.185.1)(vue@3.5.42(typescript@7.0.2))':
     dependencies:
       '@bytecodealliance/preview2-shim': 0.31.1
       '@celestia-island/tairitsu-host-client': 0.1.0
