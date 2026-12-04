@@ -46,7 +46,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\shun-installer.exe dist\shun-installer-windows-x64.exe
           $sha = (Get-FileHash dist\shun-installer-windows-x64.exe -Algorithm SHA256).Hash.ToLower()
-          "$sha  shun-installer-windows-x64.exe" | Out-File -Encoding ascii dist\shun-installer-windows-x64.exe.sha256
+          [IO.File]::WriteAllText("$PWD/dist/shun-installer-windows-x64.exe.sha256", "$sha  shun-installer-windows-x64.exe`n", [System.Text.Encoding]::ASCII)
 
       - name: Upload to release
         uses: softprops/action-gh-release@v2

@@ -49,6 +49,10 @@ pub mod help;
 pub mod fs_probe;
 pub mod msix;
 pub mod payload;
+// `<artifact>.sha256` sidecar spelling + streaming digest for the build
+// CLI's published artifacts. Pure and always compiled, so the format is
+// unit-tested on hosts that cannot build the Windows installer lane.
+pub mod sidecar;
 // The stamp container: generic shells made product-specific by appended
 // data (see the module docs). It packs through the always-compiled
 // payload pipeline, but its shells are only assembled by the online

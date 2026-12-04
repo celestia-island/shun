@@ -762,3 +762,9 @@ script = "scripts/post_install.ds"   # relativo al payload, empaquetado con él
 Un gancho que falla tira el flujo. El contrato completo — fases, el
 entorno que ven los ganchos (`SHUN_LANGUAGE` entre otros) y ejemplos —
 vive en la [nota de diseño de scripting](../design/scripting.md).
+
+## Descargas verificadas y archivos de resumen
+
+Para clientes que descargan un artefacto completo, `shun::update::fetch_verified(url, expected_sha256, destination)` transmite los bytes con un búfer fijo y reemplaza el destino solo cuando la respuesta HTTP 200 completa coincide con el SHA-256 en minúsculas proporcionado por el llamador. Cualquier otro estado (incluido 206), truncamiento, error de E/S, pin inválido o resumen incorrecto conserva intacto el destino anterior y elimina el temporal. El pin procede del manifiesto firmado de la versión, no de la configuración estática del cliente antiguo.
+
+`shun build` escribe `<artifact>.sha256` junto al instalador y al paquete `.shun` después de la firma final. El contenido usa el formato de `sha256sum`: `<hex-minúsculas>  <nombre>` + `\n` (dos espacios y un LF). Verifíquelo en el directorio de descarga con `sha256sum -c <artifact>.sha256`. Es una primitiva de integridad para el canal de actualización, no una promesa de autoactualización desatendida para todos los productos.

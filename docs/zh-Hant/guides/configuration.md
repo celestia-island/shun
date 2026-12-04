@@ -608,3 +608,9 @@ script = "scripts/post_install.ds"   # payload 相對路徑，隨 payload 打包
 
 失敗的鉤子會中斷整個流程。完整契約——階段、鉤子可見的環境（含
 `SHUN_LANGUAGE`）與示例——見[指令碼設計筆記](../design/scripting.md)。
+
+## 校驗下載與摘要旁檔
+
+需要下載完整產物的更新用戶端可呼叫 `shun::update::fetch_verified(url, expected_sha256, destination)`：固定大小緩衝串流下載，只有完整 HTTP 200 回應的 SHA-256 與呼叫方指定的小寫摘要一致時才取代目標。任何其他狀態碼（含 206）、傳輸截斷、I/O 錯誤、非法 pin 或摘要不符，都不會改動既有目標，並會清除暫存檔。pin 必須來自簽名發佈清單，不可寫死在舊用戶端設定裡。
+
+`shun build` 在最終簽章後，於安裝器與 `.shun` 套件旁寫入 `<artifact>.sha256`。內文採 `sha256sum` 格式 `<小寫十六進位>  <檔名>` + `\n`（兩個空格、一個 LF）。於下載目錄執行 `sha256sum -c <artifact>.sha256` 即可驗證。這是更新通道的完整性原語，不代表所有產品都已具備無人值守自更新能力。

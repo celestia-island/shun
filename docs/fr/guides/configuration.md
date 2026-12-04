@@ -761,3 +761,9 @@ script = "scripts/post_install.ds"   # relatif au payload, empaqueté avec lui
 Un hook qui échoue fait échouer le flux. Le contrat complet — phases,
 environnement vu par les hooks (`SHUN_LANGUAGE` entre autres) et
 exemples — vit dans la [note de design sur le scripting](../design/scripting.md).
+
+## Téléchargements vérifiés et fichiers de somme
+
+Pour un client qui télécharge un artefact complet, `shun::update::fetch_verified(url, expected_sha256, destination)` transmet les octets par tampon fixe et ne remplace la destination que si la réponse HTTP 200 complète correspond au SHA-256 minuscule fourni par l’appelant. Tout autre statut (dont 206), troncature, erreur d’E/S, pin invalide ou somme incorrecte préserve la destination existante et supprime le fichier temporaire. Le pin vient du manifeste signé de la version, pas de la configuration statique de l’ancien client.
+
+`shun build` écrit `<artifact>.sha256` près de l’installateur et du paquet `.shun` après la signature finale. Le corps suit le format `sha256sum` : `<hex-minuscules>  <nom>` + `\n` (deux espaces, un LF). Vérifiez-le dans le répertoire de téléchargement avec `sha256sum -c <artifact>.sha256`. Il s’agit d’une primitive d’intégrité du canal de mise à jour, pas d’une promesse d’auto-mise-à-jour pour tous les produits.

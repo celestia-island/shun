@@ -564,9 +564,23 @@ fn run(command: CliCommand) -> Result<(), String> {
                 }
             }
 
+            // 5. Digest sidecars — LAST, so the hashes describe the bytes
+            //    as published: Authenticode rewrites the installer (the
+            //    signature lands in the PE certificate table), so a hash
+            //    taken before step 4 would never match the shipped file.
+            //    Both artifacts are collected: the installer and the
+            //    payload package (the online installer's release asset).
+            let sidecars = [
+                write_digest_sidecar(&installer)?,
+                write_digest_sidecar(&package)?,
+            ];
+
             println!("build complete:");
             println!("  installer package: {}", package.display());
             println!("  installer binary:  {}", installer.display());
+            for sidecar in &sidecars {
+                println!("  digest sidecar:    {}", sidecar.display());
+            }
             Ok(())
         }
         CliCommand::Msix {
@@ -648,6 +662,17 @@ fn run(command: CliCommand) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Writes `<artifact>.sha256` (the `sha256sum` spelling: lowercase hex,
+/// two spaces, the file name, one newline) for a just-published build
+/// artifact, hashing the file as it sits on disk NOW. Both spelling and
+/// digest come from [`shun::sidecar`], which is pure and always
+/// compiled — so the format is unit-tested on hosts where this
+/// Windows-facing CLI cannot even be built.
+fn write_digest_sidecar(artifact: &Path) -> Result<PathBuf, String> {
+    shun::sidecar::write_sidecar(artifact)
+        .map_err(|e| format!("sha256 sidecar for {}: {e}", artifact.display()))
 }
 
 /// `shun stage` — build the declaring application and place its binary
@@ -1138,5 +1163,91 @@ mod static_crt_tests {
         assert!(is_msvc_target(Some("aarch64-pc-windows-msvc")));
         assert!(!is_msvc_target(Some("x86_64-pc-windows-gnu")));
         assert!(!is_msvc_target(Some("x86_64-unknown-linux-gnu")));
+    }
+}
+
+#[cfg(test)]
+mod digest_sidecar_wiring_tests {
+    use super::*;
+
+    /// The Build flow's ordered steps, derived from SOURCE TEXT.
+    ///
+    /// A plain "offset of A < offset of B" assertion stays green when the
+    /// whole sidecar block is hoisted above the signing call inside the same
+    /// segment (both offsets move, the relative order flips). Returning the
+    /// steps in the order they actually appear makes a hoist visible — and
+    /// taking the text as a parameter lets the control below feed a
+    /// deliberately hoisted source, so this is not a helper that merely
+    /// restates the production source.
+    fn build_step_order(source: &'static str) -> Vec<&'static str> {
+        let segment = source
+            .split("#[cfg(test)]\nmod digest_sidecar_wiring_tests")
+            .next()
+            .expect("the production Build flow precedes the test module")
+            .split("// 3. Collect artifacts")
+            .nth(1)
+            .expect("Build's collect/sign/publish sequence is present");
+        let mut steps = [
+            ("collect", segment.find("std::fs::write(&package")),
+            ("sign", segment.find("sign::sign_files")),
+            (
+                "installer-sidecar",
+                segment.find("write_digest_sidecar(&installer)"),
+            ),
+            (
+                "package-sidecar",
+                segment.find("write_digest_sidecar(&package)"),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, offset)| (offset.expect(name), name))
+        .collect::<Vec<_>>();
+        steps.sort_unstable();
+        steps.into_iter().map(|(_, name)| name).collect()
+    }
+
+    #[test]
+    fn the_build_flow_collects_signs_then_writes_both_sidecars() {
+        assert_eq!(
+            build_step_order(include_str!("shun.rs")),
+            vec!["collect", "sign", "installer-sidecar", "package-sidecar"],
+            "the Build flow must collect artifacts, sign them, and only then hash them"
+        );
+    }
+
+    #[test]
+    fn a_hoisted_sidecar_block_is_reported_out_of_order() {
+        // Negative control with teeth: the SAME helper, fed a source whose
+        // sidecar calls sit before the signing call, must report the hoisted
+        // order. A helper that ignored its input and always echoed the
+        // production order would fail here.
+        const HOISTED: &str = "// 3. Collect artifacts\n\
+            let package = 1; std::fs::write(&package, b\"\");\n\
+            let sidecars = [write_digest_sidecar(&installer)?, write_digest_sidecar(&package)?];\n\
+            sign::sign_files(std::slice::from_ref(&installer), &signing);\n";
+        assert_eq!(
+            build_step_order(HOISTED),
+            vec!["collect", "installer-sidecar", "package-sidecar", "sign"],
+            "a sidecar block moved above signing must be reported as such"
+        );
+    }
+
+    #[test]
+    fn sidecars_describe_the_bytes_at_publication_time_not_an_earlier_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = dir.path().join("app-setup.exe");
+        let package = dir.path().join("app.shun");
+        std::fs::write(&installer, b"unsigned bytes").unwrap();
+        std::fs::write(&package, b"payload").unwrap();
+        // Simulate the PE signature mutation between collection and the final
+        // sidecar step: the helper must hash the file as it exists NOW.
+        std::fs::write(&installer, b"signed bytes with a different digest").unwrap();
+
+        let installer_sidecar = write_digest_sidecar(&installer).unwrap();
+        let package_sidecar = write_digest_sidecar(&package).unwrap();
+        let expected = shun::sidecar::file_sha256_hex(&installer).unwrap();
+        let body = std::fs::read_to_string(installer_sidecar).unwrap();
+        assert_eq!(body, format!("{expected}  app-setup.exe\n"));
+        assert!(package_sidecar.is_file());
     }
 }
