@@ -728,3 +728,9 @@ script = "scripts/post_install.ds"   # payload-relative, packed with the payload
 A failing hook fails the flow. The full contract — phases, the
 environment hooks see (`SHUN_LANGUAGE` among them), and examples —
 lives in the [scripting design note](../design/scripting.md).
+
+## Verified downloads and digest sidecars
+
+For update clients that download a complete artifact rather than an online payload, `shun::update::fetch_verified(url, expected_sha256, destination)` streams bytes through a fixed-size buffer and replaces the destination only when the complete HTTP 200 response hashes to the caller-supplied lowercase SHA-256. Any other status (including 206), transport truncation, I/O failure, malformed pin, or digest mismatch leaves an existing destination untouched and removes the temporary file. The pin belongs to the signed release manifest, not to the old client's static configuration.
+
+`shun build` writes `<artifact>.sha256` beside both the installer and the `.shun` package after the final signing step, so each sidecar describes the final published bytes. Its body uses the `sha256sum` form `<lowercase-hex>  <filename>` + `\n` (two spaces, one LF). Verify it in the download directory with `sha256sum -c <artifact>.sha256`. This is a digest primitive for the update channel, not a claim that every product already has an unattended self-updater.
