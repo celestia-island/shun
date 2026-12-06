@@ -72,7 +72,7 @@ jobs:
         if: runner.os == 'Windows'
         working-directory: shell/web
         run: |
-          npm install -g pnpm@11
+          npm install -g pnpm@12
           pnpm install
           pnpm build
 
