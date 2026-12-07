@@ -9,7 +9,7 @@ importers:
   .:
     dependencies:
       '@celestia-island/hikari':
-        specifier: ^0.55.499
+        specifier: ^0.55
         version: 0.55.544(@types/three@0.185.4)(three@0.185.1)(vue@3.5.47(typescript@7.0.2))
       '@tauri-apps/api':
         specifier: ^2
