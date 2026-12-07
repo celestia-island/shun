@@ -83,7 +83,7 @@ jobs:
           node-version: 22
 
       - name: Install pnpm
-        run: npm install -g pnpm@11
+        run: npm install -g pnpm@12
 
       - name: Build shell frontend
         working-directory: shell/web
