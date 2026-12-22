@@ -21,7 +21,7 @@ ureq = "^2"
 # The exe-resource ICO is generated from the manifest's product logo at
 # build time (see build.rs `write_logo_ico`) — decode the source logo,
 # encode the multi-size ICO.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
+image = { version = "^0.25", default-features = false, features = ["png", "jpeg", "webp", "ico"] }
 
 [dependencies]
 # Argument face + the TUI renderer.
@@ -33,20 +33,20 @@ crossterm = "^0.28"
 ratatui-image = { version = "^8", default-features = false, features = ["crossterm", "image-defaults"] }
 # Display-width-aware label padding for the terminal face (CJK labels).
 unicode-width = "^0.2"
-eframe = "0.32"
-egui = "0.32"
+eframe = "^0.32"
+egui = "^0.32"
 # HWND access for the DWM corner/shadow hint (the frame's own handle).
-raw-window-handle = "0.6"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+raw-window-handle = "^0.6"
+image = { version = "^0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 # Lucide caption icons: the same icon set the webview face imports
 # (lucide-vue-next) — the egui face rasterizes the identical SVG path
 # data instead of hand-drawn lookalikes.
-resvg = "0.45"
+resvg = "^0.45"
 # Pinned on the same backend tauri-plugin-dialog defaults to (gtk3):
 # rfd 0.17 flipped its own default to xdg-portal, and the feature
 # unification of the two exclusive backends is a build error (rfd's
 # build script refuses both at once).
-rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
+rfd = { version = "^0.17", default-features = false, features = ["gtk3"] }
 serde.workspace = true
 serde_json = "^1"
 base64 = "^0.22"
@@ -66,7 +66,7 @@ tauri-plugin-opener = { version = "^2" }
 # online payload lane rides). Platform-neutral: the fallback UI runs on
 # every host the shell builds for, and so does its wallpaper.
 ureq = "^2"
-memmap2 = "0.9"
+memmap2 = "^0.9"
 
 [dev-dependencies]
 # The entry-point tests stage a real payload tree and pack it.
@@ -77,7 +77,7 @@ default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "^0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_UI_WindowsAndMessaging",
@@ -96,7 +96,7 @@ windows-sys = { version = "0.61", features = [
 # is what surfaces tauri's English "runtime missing" box). Pinned to the
 # same minor the lockfile already resolves for tauri (a looser line
 # would compile a second wry tree for nothing).
-wry = "0.57"
+wry = "^0.57"
 # Right-click suppression in the webview face (src/webview_hardening.rs):
 # SetAreDefaultContextMenusEnabled on the live WebView2 settings object,
 # release builds only. Kept on the same minor line tauri/wry build
