@@ -4,6 +4,12 @@ Cargo.lock
 *.swo
 *~
 .DS_Store
+Thumbs.db
+*.bak
+*.orig
+*.rej
+*.log
+.env
 __pycache__/
 *.pyc
 
