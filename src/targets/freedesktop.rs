@@ -1,7 +1,7 @@
-//! freedesktop.org registration for Linux — the `.desktop` entry is the
-//! single primitive every desktop environment understands (launchers,
-//! taskbars, docks), and everything is per-user under `~/.local/share`:
-//! no elevation, the direct analog of shun's HKCU model on Windows.
+//! Linux registration — one primitive: a per-user `.desktop` launcher
+//! under `$XDG_DATA_HOME/applications` (falling back to
+//! `~/.local/share/applications`), the freedesktop counterpart of
+//! shun's HKCU model on Windows.
 //!
 //! The writer here is plain data plumbing, so it compiles (and is
 //! unit-tested) on every platform; the process-spawning half —
@@ -13,9 +13,11 @@
 //! Software / KDE Discover never list non-package apps — which is why the
 //! entry always carries an `Uninstall` Desktop Action.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::error::ShunError;
+use crate::payload::replace_file;
 use crate::targets::install::{InstallContext, Registration, UNINSTALLER_NAME, VerbTarget};
 
 /// Renders the `.desktop` document for an install context: launcher
@@ -30,35 +32,58 @@ pub fn render_desktop_entry(ctx: &InstallContext) -> String {
     let exe = ctx.install_dir.join(main_exe);
     let wm_class = main_exe
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| main_exe.to_string_lossy().into_owned());
+        .map(|s| sanitize_desktop_value(&s.to_string_lossy()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sanitize_desktop_value(&main_exe.to_string_lossy()));
 
     // The Actions= list references the group ids below it; ids are known
-    // before the groups render.
-    let mut actions = Vec::new();
+    // and deduplicated before the groups render.
+    let mut seen_ids = HashSet::new();
+    let mut verb_actions: Vec<(String, &crate::targets::install::VerbSpec)> = Vec::new();
     for verb in &ctx.verbs {
-        actions.push(action_id(&verb.key));
+        let base_id = action_id(&verb.key);
+        let mut id = base_id.clone();
+        if id == "Uninstall" {
+            id = "Uninstall-action".to_string();
+        }
+        let mut suffix = 2usize;
+        while !seen_ids.insert(id.clone()) {
+            id = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+        verb_actions.push((id, verb));
     }
-    actions.push("Uninstall".to_string());
+    seen_ids.insert("Uninstall".to_string());
+
+    let mut action_list: Vec<String> = verb_actions.iter().map(|(id, _)| id.clone()).collect();
+    action_list.push("Uninstall".to_string());
 
     let mut doc = String::from("[Desktop Entry]\n");
     doc.push_str("Type=Application\n");
-    doc.push_str(&format!("Name={}\n", ctx.product));
-    if let Some(publisher) = &ctx.publisher {
-        doc.push_str(&format!("Comment={publisher}\n"));
+    doc.push_str(&format!("Name={}\n", sanitize_desktop_value(&ctx.product)));
+    if let Some(publisher) = &ctx.publisher
+        && !publisher.trim().is_empty()
+    {
+        doc.push_str(&format!("Comment={}\n", sanitize_desktop_value(publisher)));
     }
-    doc.push_str(&format!("Exec=\"{}\"\n", exe.display()));
+    doc.push_str(&format!(
+        "Exec=\"{}\"\n",
+        sanitize_desktop_value(&exe.display().to_string())
+    ));
     if let Some(icon) = &ctx.icon {
-        doc.push_str(&format!("Icon={}\n", ctx.install_dir.join(icon).display()));
+        doc.push_str(&format!(
+            "Icon={}\n",
+            sanitize_desktop_value(&ctx.install_dir.join(icon).display().to_string())
+        ));
     }
     doc.push_str("Terminal=false\n");
     doc.push_str("Categories=Utility;\n");
     doc.push_str(&format!("StartupWMClass={wm_class}\n"));
-    doc.push_str(&format!("Actions={};\n", actions.join(";")));
+    doc.push_str(&format!("Actions={};\n", action_list.join(";")));
 
-    for (verb, id) in ctx.verbs.iter().zip(&actions) {
+    for (id, verb) in verb_actions {
         doc.push_str(&format!("\n[Desktop Action {id}]\n"));
-        doc.push_str(&format!("Name={}\n", verb.display));
+        doc.push_str(&format!("Name={}\n", sanitize_desktop_value(&verb.display)));
         doc.push_str(&format!(
             "Exec={}\n",
             desktop_action_exec(ctx, main_exe, &verb.target)
@@ -66,28 +91,66 @@ pub fn render_desktop_entry(ctx: &InstallContext) -> String {
     }
     doc.push_str(&format!(
         "\n[Desktop Action Uninstall]\nName=Uninstall {}\nExec=\"{}\" --uninstall\n",
-        ctx.product,
-        ctx.install_dir.join(UNINSTALLER_NAME).display()
+        sanitize_desktop_value(&ctx.product),
+        sanitize_desktop_value(&ctx.install_dir.join(UNINSTALLER_NAME).display().to_string())
     ));
     doc
+}
+
+/// Strips CR/LF, NUL, and other C0 control characters so untrusted metadata
+/// cannot inject extra keys or forged `[Desktop Action ...]` groups into
+/// the generated `.desktop` INI file.
+fn sanitize_desktop_value(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || ((c as u32) < 0x20 && c != '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Quotes a single path argument according to the Freedesktop Desktop Entry
+/// Specification `Exec` key rules (inside double quotes, `"`, `\``, `$`,
+/// and `%` must be escaped; control chars are disallowed).
+fn desktop_exec_quote(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            '\r' | '\n' => out.push(' '),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// The command line a desktop action runs: the same verb mapping the
 /// Windows backend registers, in freedesktop quoting.
 fn desktop_action_exec(ctx: &InstallContext, main_exe: &Path, target: &VerbTarget) -> String {
     match target {
-        VerbTarget::DataFolder => format!("xdg-open \"{}\"", ctx.install_dir.display()),
+        VerbTarget::DataFolder => format!("xdg-open {}", desktop_exec_quote(&ctx.install_dir)),
         VerbTarget::Uninstall => format!(
-            "\"{}\" --uninstall",
-            ctx.install_dir.join(UNINSTALLER_NAME).display()
+            "{} --uninstall",
+            desktop_exec_quote(&ctx.install_dir.join(UNINSTALLER_NAME))
         ),
         VerbTarget::App { arguments } => {
-            let exe = ctx.install_dir.join(main_exe).display().to_string();
-            let arguments = arguments.trim();
+            let exe = desktop_exec_quote(&ctx.install_dir.join(main_exe));
+            let arguments = sanitize_desktop_value(arguments.trim());
             if arguments.is_empty() {
-                format!("\"{exe}\"")
+                exe
             } else {
-                format!("\"{exe}\" {arguments}")
+                format!("{exe} {arguments}")
             }
         }
     }
@@ -116,14 +179,24 @@ fn action_id(key: &str) -> String {
     format!("{head}{}", chars.as_str())
 }
 
-/// `~/.local/share/applications`, honoring `$XDG_DATA_HOME`.
+fn applications_dir_from(xdg_data_home: Option<&str>, home: Option<&str>) -> PathBuf {
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(xdg).join("applications");
+    }
+    if let Some(home) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(home).join(".local/share/applications");
+    }
+    PathBuf::from(".local/share/applications")
+}
+
+/// `~/.local/share/applications`, honoring non-empty `$XDG_DATA_HOME`
+/// (per the XDG Base Directory Specification, empty values fall back to
+/// `$HOME/.local/share`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn applications_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from(".local/share"))
-        .join("applications")
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    applications_dir_from(xdg.as_deref(), home.as_deref())
 }
 
 /// Linux registration backend: per-user `.desktop` launcher + desktop
@@ -132,9 +205,24 @@ fn applications_dir() -> PathBuf {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LinuxRegistration;
 
+/// Formats an `x-scheme-handler/<scheme>` MIME type when `scheme` follows
+/// RFC 3986 scheme syntax (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`),
+/// returning `None` for empty, flag-like, or injection strings.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn deep_link_mime_type(scheme: &str) -> Option<String> {
+    let s = scheme.trim();
+    let bytes = s.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    valid.then(|| format!("x-scheme-handler/{s}"))
+}
+
 #[cfg(target_os = "linux")]
-impl Registration for LinuxRegistration {
-    fn register(&self, ctx: &InstallContext) -> Result<(), ShunError> {
+impl LinuxRegistration {
+    fn register_in(&self, ctx: &InstallContext, applications_dir: &Path) -> Result<(), ShunError> {
         use std::os::unix::fs::PermissionsExt;
 
         // Machine-wide scope is a Windows surface; the freedesktop/macOS
@@ -150,13 +238,15 @@ impl Registration for LinuxRegistration {
         };
 
         // Self-copy the uninstaller beside the payload (same contract as
-        // the Windows backend).
+        // the Windows backend), using safe sibling replacement so upgrades
+        // over an active uninstaller never truncate in place.
         let uninstaller = ctx.install_dir.join(UNINSTALLER_NAME);
-        if let Ok(current) = std::env::current_exe() {
-            if current != uninstaller {
-                std::fs::create_dir_all(&ctx.install_dir)?;
-                std::fs::copy(current, &uninstaller)?;
-            }
+        if let Ok(current) = std::env::current_exe()
+            && current != uninstaller
+        {
+            std::fs::create_dir_all(&ctx.install_dir)?;
+            let bytes = std::fs::read(current)?;
+            replace_file(&uninstaller, &bytes)?;
         }
 
         // The archive stores 0644 for every entry; the entry point (and
@@ -165,39 +255,54 @@ impl Registration for LinuxRegistration {
             ctx.install_dir.join(main_exe),
             std::fs::Permissions::from_mode(0o755),
         )?;
-        std::fs::set_permissions(&uninstaller, std::fs::Permissions::from_mode(0o755))?;
+        if uninstaller.exists() {
+            std::fs::set_permissions(&uninstaller, std::fs::Permissions::from_mode(0o755))?;
+        }
 
-        let dir = applications_dir();
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(applications_dir)?;
         let stem = crate::targets::install::shortcut_stem(&ctx.product);
         let desktop_file = format!("{stem}.desktop");
-        std::fs::write(dir.join(&desktop_file), render_desktop_entry(ctx))?;
+        std::fs::write(
+            applications_dir.join(&desktop_file),
+            render_desktop_entry(ctx),
+        )?;
 
         // MIME-database refresh, plus claiming the configured deep-link
         // schemes as this launcher's defaults (writes mimeapps.list) —
         // both best-effort; DEs re-scan lazily when the tools are absent.
         let _ = std::process::Command::new("update-desktop-database")
-            .arg(&dir)
+            .arg(applications_dir)
             .status();
-        for scheme in &ctx.deep_links {
+        for mime in ctx.deep_links.iter().filter_map(|s| deep_link_mime_type(s)) {
             let _ = std::process::Command::new("xdg-mime")
-                .args([
-                    "default",
-                    &desktop_file,
-                    &format!("x-scheme-handler/{scheme}"),
-                ])
+                .args(["default", &desktop_file, &mime])
                 .status();
         }
         Ok(())
     }
 
-    fn unregister(&self, ctx: &InstallContext) -> Result<(), ShunError> {
+    fn unregister_in(
+        &self,
+        ctx: &InstallContext,
+        applications_dir: &Path,
+    ) -> Result<(), ShunError> {
         let stem = crate::targets::install::shortcut_stem(&ctx.product);
-        let _ = std::fs::remove_file(applications_dir().join(format!("{stem}.desktop")));
+        let _ = std::fs::remove_file(applications_dir.join(format!("{stem}.desktop")));
         let _ = std::process::Command::new("update-desktop-database")
-            .arg(applications_dir())
+            .arg(applications_dir)
             .status();
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Registration for LinuxRegistration {
+    fn register(&self, ctx: &InstallContext) -> Result<(), ShunError> {
+        self.register_in(ctx, &applications_dir())
+    }
+
+    fn unregister(&self, ctx: &InstallContext) -> Result<(), ShunError> {
+        self.unregister_in(ctx, &applications_dir())
     }
 }
 
@@ -219,7 +324,7 @@ impl Registration for LinuxRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::targets::install::VerbSpec;
+    use crate::targets::install::{InstallScope, VerbSpec};
 
     fn ctx() -> InstallContext {
         InstallContext {
@@ -230,7 +335,7 @@ mod tests {
             main_exe: Some(PathBuf::from("bin/shun-demo")),
             portable: false,
             portable_marker: crate::targets::install::PORTABLE_MARKER.to_string(),
-            scope: crate::targets::install::InstallScope::User,
+            scope: InstallScope::User,
             desktop_shortcut: false,
             start_menu_shortcut: false,
             launch_after_install: false,
@@ -307,5 +412,165 @@ mod tests {
     fn action_ids_are_sanitized_and_capitalized() {
         assert_eq!(action_id("open data/x"), "Open-data-x");
         assert_eq!(action_id("///"), "Action");
+    }
+
+    #[test]
+    fn desktop_entry_neutralizes_newline_section_injection() {
+        let mut context = ctx();
+        context.product = "Demo\nType=Link\nURL=https://evil.example".into();
+        context.publisher = Some("Pub\n[Desktop Action Evil]\nExec=sh".into());
+        context.verbs = vec![VerbSpec {
+            key: "run".into(),
+            display: "Run\nExec=/bin/evil".into(),
+            target: VerbTarget::App {
+                arguments: "--ok\nHidden=true".into(),
+            },
+        }];
+        let doc = render_desktop_entry(&context);
+        assert!(!doc.lines().any(|line| line == "[Desktop Action Evil]"));
+        assert!(!doc.lines().any(|line| line == "Type=Link"));
+        assert!(!doc.lines().any(|line| line == "Hidden=true"));
+        assert!(doc.contains("Name=Demo Type=Link URL=https://evil.example"));
+    }
+
+    #[test]
+    fn desktop_entry_deduplicates_action_ids_and_reserves_uninstall() {
+        let mut context = ctx();
+        context.verbs = vec![
+            VerbSpec {
+                key: "uninstall".into(),
+                display: "Custom uninstall".into(),
+                target: VerbTarget::App {
+                    arguments: "--clean".into(),
+                },
+            },
+            VerbSpec {
+                key: "open data".into(),
+                display: "Open 1".into(),
+                target: VerbTarget::DataFolder,
+            },
+            VerbSpec {
+                key: "open-data".into(),
+                display: "Open 2".into(),
+                target: VerbTarget::DataFolder,
+            },
+            VerbSpec {
+                key: "///".into(),
+                display: "Other 1".into(),
+                target: VerbTarget::DataFolder,
+            },
+            VerbSpec {
+                key: "???".into(),
+                display: "Other 2".into(),
+                target: VerbTarget::DataFolder,
+            },
+        ];
+        let doc = render_desktop_entry(&context);
+        assert!(
+            doc.contains(
+                "Actions=Uninstall-action;Open-data;Open-data-2;Action;Action-2;Uninstall;"
+            )
+        );
+        assert_eq!(doc.matches("[Desktop Action Uninstall]").count(), 1);
+        assert!(doc.contains("[Desktop Action Uninstall-action]"));
+        assert!(doc.contains("[Desktop Action Open-data]"));
+        assert!(doc.contains("[Desktop Action Open-data-2]"));
+        assert!(doc.contains("[Desktop Action Action]"));
+        assert!(doc.contains("[Desktop Action Action-2]"));
+    }
+
+    #[test]
+    fn desktop_exec_quote_escapes_special_characters_and_percent() {
+        assert_eq!(
+            desktop_exec_quote(Path::new("/opt/100% $HOME/\"app\"/`id`\\bin")),
+            "\"/opt/100%% \\$HOME/\\\"app\\\"/\\`id\\`\\\\bin\""
+        );
+    }
+
+    #[test]
+    fn applications_dir_honors_xdg_spec_fallbacks() {
+        assert_eq!(
+            applications_dir_from(Some("/custom/xdg"), Some("/home/alice")),
+            PathBuf::from("/custom/xdg/applications")
+        );
+        assert_eq!(
+            applications_dir_from(Some("   "), Some("/home/alice")),
+            PathBuf::from("/home/alice/.local/share/applications")
+        );
+        assert_eq!(
+            applications_dir_from(None, Some("")),
+            PathBuf::from(".local/share/applications")
+        );
+        assert_eq!(
+            applications_dir_from(None, None),
+            PathBuf::from(".local/share/applications")
+        );
+    }
+
+    #[test]
+    fn deep_link_mime_type_accepts_rfc3986_schemes_and_rejects_injection() {
+        assert_eq!(
+            deep_link_mime_type("shundemo"),
+            Some("x-scheme-handler/shundemo".into())
+        );
+        assert_eq!(
+            deep_link_mime_type(" my-app+1.0 "),
+            Some("x-scheme-handler/my-app+1.0".into())
+        );
+        for bad in [
+            "",
+            "   ",
+            "--help",
+            "1abc",
+            "a/b",
+            "a b",
+            "a;rm",
+            "a\nExec=sh",
+        ] {
+            assert_eq!(
+                deep_link_mime_type(bad),
+                None,
+                "expected scheme {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_registration_writes_and_removes_desktop_entry_in_isolated_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path().join("app");
+        std::fs::create_dir_all(install_dir.join("bin")).unwrap();
+        std::fs::write(install_dir.join("bin/shun-demo"), b"#!/bin/sh\n").unwrap();
+        let apps_dir = tmp.path().join("xdg/applications");
+
+        let mut context = ctx();
+        context.install_dir = install_dir.clone();
+        context.scope = InstallScope::Machine;
+        assert!(matches!(
+            LinuxRegistration.register_in(&context, &apps_dir),
+            Err(ShunError::Unsupported(_))
+        ));
+
+        context.scope = InstallScope::User;
+        LinuxRegistration.register_in(&context, &apps_dir).unwrap();
+        let desktop = apps_dir.join(format!(
+            "{}.desktop",
+            crate::targets::install::shortcut_stem(&context.product)
+        ));
+        assert!(desktop.is_file());
+        let mode = std::fs::metadata(install_dir.join("bin/shun-demo"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+
+        LinuxRegistration
+            .unregister_in(&context, &apps_dir)
+            .unwrap();
+        assert!(!desktop.exists());
     }
 }

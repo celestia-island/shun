@@ -48,7 +48,8 @@ pub fn is_elevated() -> bool {
 /// Re-launches the current executable elevated with `args` (the runas
 /// verb — Windows shows the UAC consent). Returns `Ok(true)` when the
 /// elevated process spawned (the caller should exit; the relaunched
-/// copy carries on) and `Ok(false)` when the user declined the prompt.
+/// copy carries on) and `Ok(false)` when the prompt was declined or
+/// `ShellExecuteW` failed to launch (e.g. access denied / missing exe).
 #[cfg(windows)]
 pub fn relaunch_elevated(args: &str) -> Result<bool, ShunError> {
     use std::os::windows::ffi::OsStrExt;
@@ -83,4 +84,17 @@ pub fn relaunch_elevated(_args: &str) -> Result<bool, ShunError> {
     Err(ShunError::Unsupported(
         "machine-scope elevation (windows only)",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_elevation_reports_absent_and_unsupported() {
+        assert!(!is_elevated());
+        let err = relaunch_elevated("--scope machine").unwrap_err();
+        assert!(matches!(err, ShunError::Unsupported(_)));
+    }
 }

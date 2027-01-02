@@ -10,12 +10,30 @@
 //! nothing to register on macOS and register as a no-op — the portable
 //! mode conventions apply.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::error::ShunError;
+#[cfg(target_os = "macos")]
+use crate::targets::install::PORTABLE_MARKER;
 use crate::targets::install::{InstallContext, Registration};
+use crate::targets::plist::bundle_identifier;
 #[cfg(target_os = "macos")]
 use crate::targets::plist::render_info_plist;
+
+/// Derives a fallback `.app` bundle identifier from `ctx.aumid` (when
+/// present and non-empty) or `bundle_identifier(publisher, product)`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn fallback_bundle_id(ctx: &InstallContext) -> String {
+    if let Some(aumid) = ctx
+        .aumid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return aumid.to_string();
+    }
+    bundle_identifier(ctx.publisher.as_deref(), &ctx.product)
+}
 
 /// macOS registration backend (bundle completion + Launch Services).
 #[derive(Debug, Clone, Copy, Default)]
@@ -138,52 +156,93 @@ impl Registration for MacOSRegistration {
     }
 }
 
-/// Path helper re-exported for the bundle-detection unit test below.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn bundle_for(install_dir: &Path, main_exe: &Path) -> Option<PathBuf> {
-    app_bundle(&InstallContext {
-        product: String::new(),
-        version: String::new(),
-        publisher: None,
-        install_dir: install_dir.to_path_buf(),
-        main_exe: Some(main_exe.to_path_buf()),
-        portable: false,
-        portable_marker: crate::targets::install::PORTABLE_MARKER.to_string(),
-        scope: crate::targets::install::InstallScope::User,
-        desktop_shortcut: false,
-        start_menu_shortcut: false,
-        launch_after_install: false,
-        verbs: Vec::new(),
-        deep_links: Vec::new(),
-        aumid: None,
-        icon: None,
-        non_empty_allowlist: Vec::new(),
-        estimated_size_kb: 0,
-        language: None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+    use crate::targets::install::{InstallScope, PORTABLE_MARKER};
+
+    fn test_ctx(install_dir: &Path, main_exe: Option<&str>) -> InstallContext {
+        InstallContext {
+            product: String::new(),
+            version: String::new(),
+            publisher: None,
+            install_dir: install_dir.to_path_buf(),
+            main_exe: main_exe.map(PathBuf::from),
+            portable: false,
+            portable_marker: PORTABLE_MARKER.to_string(),
+            scope: InstallScope::User,
+            desktop_shortcut: false,
+            start_menu_shortcut: false,
+            launch_after_install: false,
+            verbs: Vec::new(),
+            deep_links: Vec::new(),
+            aumid: None,
+            icon: None,
+            non_empty_allowlist: Vec::new(),
+            estimated_size_kb: 0,
+            language: None,
+        }
+    }
 
     #[test]
     fn app_bundle_is_found_through_ancestors() {
         let install = Path::new("/Applications");
         assert_eq!(
-            bundle_for(install, Path::new("ShunDemo.app/Contents/MacOS/shun-demo")),
+            app_bundle(&test_ctx(
+                install,
+                Some("ShunDemo.app/Contents/MacOS/shun-demo")
+            )),
             Some(install.join("ShunDemo.app"))
         );
         // Nested helper apps inside the payload resolve to the nearest
         // wrapper, not the outermost.
         assert_eq!(
-            bundle_for(
+            app_bundle(&test_ctx(
                 install,
-                Path::new("ShunDemo.app/Contents/Frameworks/Helper.app/Contents/MacOS/helper")
-            ),
+                Some("ShunDemo.app/Contents/Frameworks/Helper.app/Contents/MacOS/helper")
+            )),
             Some(install.join("ShunDemo.app/Contents/Frameworks/Helper.app"))
         );
-        // Bare executables have no bundle.
-        assert_eq!(bundle_for(install, Path::new("bin/app")), None);
+        // Bare executables, missing entry points, and `.app` directories
+        // sitting directly at the install root return None.
+        assert_eq!(app_bundle(&test_ctx(install, Some("bin/app"))), None);
+        assert_eq!(app_bundle(&test_ctx(install, None)), None);
+        assert_eq!(
+            app_bundle(&test_ctx(
+                Path::new("/Applications/ShunDemo.app"),
+                Some("Contents/MacOS/shun-demo")
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn fallback_bundle_id_prefers_explicit_aumid_then_plist_default() {
+        let mut ctx = test_ctx(Path::new("/Applications"), None);
+        ctx.product = "My App".into();
+        ctx.publisher = Some("Acme".into());
+        assert_eq!(fallback_bundle_id(&ctx), "shun.Acme.My-App");
+
+        ctx.aumid = Some("   ".into());
+        assert_eq!(fallback_bundle_id(&ctx), "shun.Acme.My-App");
+
+        ctx.aumid = Some(" com.acme.MyApp ".into());
+        assert_eq!(fallback_bundle_id(&ctx), "com.acme.MyApp");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_backend_returns_unsupported() {
+        let ctx = test_ctx(Path::new("/Applications"), Some("bin/app"));
+        assert!(matches!(
+            MacOSRegistration.register(&ctx),
+            Err(ShunError::Unsupported(_))
+        ));
+        assert!(matches!(
+            MacOSRegistration.unregister(&ctx),
+            Err(ShunError::Unsupported(_))
+        ));
     }
 }

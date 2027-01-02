@@ -56,7 +56,7 @@ pub mod shortcuts {
 
     #[cfg(test)]
     mod tests {
-        use super::apply_shortcut_choices;
+        use super::{apply_shortcut_choices, desktop_shortcut_exists, start_menu_shortcut_exists};
 
         #[test]
         fn shortcut_choices_apply_nothing_away_from_windows() {
@@ -65,6 +65,8 @@ pub mod shortcuts {
             assert!(
                 apply_shortcut_choices("", "Demo", "demo.exe", Some(true), Some(false), "").is_ok()
             );
+            assert!(!start_menu_shortcut_exists("Demo"));
+            assert!(!desktop_shortcut_exists("Demo"));
         }
     }
 }

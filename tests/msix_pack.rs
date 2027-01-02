@@ -85,3 +85,18 @@ fn makeappx_packs_a_real_package() {
         "OPC content types stream"
     );
 }
+#[test]
+fn appxmanifest_normalizes_prerelease_and_escapes_executable() {
+    let staging = tempfile::tempdir().unwrap();
+    let mut input = inputs();
+    input.version = "1.2.3-rc.1+meta";
+    input.executable = Path::new(r"bin\app&demo.exe");
+    input.description = "Clean\0desc & \"ok\"";
+    write_manifest(staging.path(), &input).unwrap();
+
+    let manifest = std::fs::read_to_string(staging.path().join("AppxManifest.xml")).unwrap();
+    assert!(manifest.contains(r#"Version="1.2.3.0""#));
+    assert!(manifest.contains(r#"Executable="bin/app&amp;demo.exe""#));
+    assert!(manifest.contains(r#"Description="Cleandesc &amp; &quot;ok&quot;""#));
+    assert!(!manifest.contains('\0'));
+}
