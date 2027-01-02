@@ -16,6 +16,9 @@ use walkdir::WalkDir;
 use crate::error::ShunError;
 use crate::flow::{FlowEvent, FlowLog, FlowPhase};
 
+/// Fixed streaming buffer size shared by payload hashing and extraction paths.
+pub(crate) const HASH_CHUNK_SIZE: usize = 64 * 1024;
+
 /// Manifest entry name inside the payload archive.
 pub const MANIFEST_PATH: &str = "shun-manifest.json";
 
@@ -36,17 +39,14 @@ pub struct PayloadEntry {
 impl PayloadEntry {
     /// Sum of all entry sizes (progress + ARP `EstimatedSize` accounting).
     pub fn total_bytes(entries: &[PayloadEntry]) -> u64 {
-        entries.iter().map(|e| e.size).sum()
+        entries
+            .iter()
+            .fold(0u64, |acc, entry| acc.saturating_add(entry.size))
     }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    sha256_digest_hex(&Sha256::digest(bytes))
 }
 
 /// Packs a directory into a shun payload archive (zstd-compressed tar).
@@ -150,12 +150,14 @@ fn encode_tar(tar_bytes: Vec<u8>) -> Result<Vec<u8>, ShunError> {
     let workers = std::env::var("SHUN_ZSTD_WORKERS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&w| w > 0)
         .or_else(|| {
             std::thread::available_parallelism()
                 .ok()
                 .map(|n| n.get() as u32)
         })
-        .unwrap_or(1);
+        .unwrap_or(1)
+        .max(1);
 
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)
         .map_err(|e| ShunError::Config(format!("zstd encoder: {e}")))?;
@@ -231,14 +233,42 @@ impl std::io::Read for CountingReader<'_> {
 /// predicate: its declaration is authored config, not archive content,
 /// so it uses the stricter [`path_anchors_outside`] instead.
 pub(crate) fn entry_path_is_unsafe(path: &Path) -> bool {
-    path.components().any(|c| {
+    if path.as_os_str().is_empty() || path.as_os_str().to_string_lossy().contains('\0') {
+        return true;
+    }
+    let has_unsafe_component = path.components().any(|c| {
         matches!(
             c,
             std::path::Component::Prefix(_)
                 | std::path::Component::RootDir
                 | std::path::Component::ParentDir
         )
-    })
+    });
+    if has_unsafe_component {
+        return true;
+    }
+    // Foreign Windows anchors / UNC prefixes and backslash traversal
+    // segments (`..\foo`, `C:\foo`, `\\server\share`) must also be
+    // rejected on POSIX hosts where `Path::components` treats `\` as an
+    // ordinary filename character.
+    let raw = path.to_string_lossy();
+    if raw.starts_with("\\") || raw.starts_with("//") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    raw.split(['\\', '/']).any(|seg| seg == "..")
+}
+
+/// Computes an integer percentage `0..=100` without overflowing on large
+/// byte counts or dividing by zero.
+pub(crate) fn progress_percent(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    ((u128::from(done) * 100) / u128::from(total)).min(100) as u8
 }
 
 /// Whether a path spells an anchor OUTSIDE the payload on any host: an
@@ -403,8 +433,12 @@ impl ArchivePayload {
         if selected.is_empty() {
             return Err(ShunError::MissingEntry(prefix.to_path_buf()));
         }
-        let selected_sizes: Vec<u64> = selected.iter().map(|entry| entry.size).collect();
-        let total = u64::max(selected_sizes.iter().sum(), 1);
+        let total = u64::max(
+            selected
+                .iter()
+                .fold(0u64, |acc, entry| acc.saturating_add(entry.size)),
+            1,
+        );
         let mut done: u64 = 0;
         let mut written: u64 = 0;
         for entry in selected {
@@ -433,7 +467,7 @@ impl ArchivePayload {
             .files
             .get(&entry.path)
             .ok_or_else(|| ShunError::MissingEntry(entry.path.clone()))?;
-        if sha256_hex(bytes) != entry.sha256 || bytes.len() as u64 != entry.size {
+        if bytes.len() as u64 != entry.size || sha256_hex(bytes) != entry.sha256 {
             return Err(ShunError::Config(format!(
                 "payload integrity check failed for {}",
                 entry.path.display()
@@ -478,7 +512,7 @@ impl ArchivePayload {
         on_event(FlowEvent::Progress {
             phase: FlowPhase::Extract,
             step,
-            percent: Some((*done * 100 / total).min(100) as u8),
+            percent: Some(progress_percent(*done, total)),
         });
         Ok(reused)
     }
@@ -491,7 +525,7 @@ impl ArchivePayload {
 /// sibling name first, writes the new one in its place, and then tries
 /// to delete the parked copy (the delete of a still-running image fails
 /// harmlessly — the leftover is swept by the next install's pre-clean).
-fn replace_file(target: &Path, bytes: &[u8]) -> Result<(), ShunError> {
+pub(crate) fn replace_file(target: &Path, bytes: &[u8]) -> Result<(), ShunError> {
     if target.exists() {
         // Sweep any parked copies from earlier upgrades before parking a
         // fresh one (bounded: same-directory siblings, prefix-matched).
@@ -512,16 +546,18 @@ fn replace_file(target: &Path, bytes: &[u8]) -> Result<(), ShunError> {
                 }
             }
         }
+        static PARK_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let nonce = PARK_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let parked = target.with_file_name(format!(
-            "{}.shun-old-{}",
+            "{}.shun-old-{ts}-{nonce}",
             target
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
         ));
         std::fs::rename(target, &parked)?;
         match std::fs::write(target, bytes) {
@@ -554,15 +590,36 @@ fn target_is_identical(target: &Path, entry: &PayloadEntry) -> Result<bool, Shun
     if !meta.is_file() || meta.len() != entry.size {
         return Ok(false);
     }
-    let mut file = std::fs::File::open(target)?;
+    let Ok(file) = std::fs::File::open(target) else {
+        return Ok(false);
+    };
+    Ok(hash_reader(file)? == entry.sha256)
+}
+
+/// Streams `reader` through SHA-256 and returns the lowercase hex digest.
+pub(crate) fn hash_reader(mut reader: impl std::io::Read) -> Result<String, ShunError> {
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
-    let digest = hasher.finalize();
+    let mut buffer = vec![0u8; HASH_CHUNK_SIZE];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(sha256_digest_hex(&hasher.finalize()))
+}
+
+/// Formats a finalized SHA-256 digest as lowercase hexadecimal without
+/// per-byte heap allocations.
+pub(crate) fn sha256_digest_hex(digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
+        let _ = write!(&mut hex, "{byte:02x}");
     }
-    Ok(hex == entry.sha256)
+    hex
 }
 
 impl PayloadSource for ArchivePayload {
@@ -576,6 +633,7 @@ impl PayloadSource for ArchivePayload {
 
         for entry in &self.entries {
             self.stage_entry(entry, dest, &mut done, total, on_event)?;
+            done = done.saturating_add(entry.size);
         }
 
         Ok(())
@@ -708,6 +766,118 @@ mod replace_file_tests {
         let target = dir.join("fresh.exe");
         replace_file(&target, b"first image").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"first image");
+    }
+
+    #[test]
+    fn replace_file_handles_rapid_consecutive_replacements_without_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("app.exe");
+        std::fs::write(&target, b"v0").unwrap();
+        for i in 1..=20u32 {
+            let payload = format!("version-{i}");
+            replace_file(&target, payload.as_bytes()).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), payload.as_bytes());
+        }
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.contains(".shun-old-"), "leftover parked file: {name}");
+        }
+    }
+
+    #[test]
+    fn total_bytes_and_progress_percent_saturate_without_overflow() {
+        let huge = vec![
+            PayloadEntry {
+                path: PathBuf::from("a"),
+                size: u64::MAX,
+                sha256: String::new(),
+            },
+            PayloadEntry {
+                path: PathBuf::from("b"),
+                size: 1024,
+                sha256: String::new(),
+            },
+        ];
+        assert_eq!(PayloadEntry::total_bytes(&huge), u64::MAX);
+        assert_eq!(progress_percent(0, 0), 100);
+        assert_eq!(progress_percent(u64::MAX, u64::MAX), 100);
+        assert_eq!(progress_percent(u64::MAX / 2, u64::MAX), 49);
+        assert_eq!(progress_percent(500, 500), 100);
+    }
+
+    #[test]
+    fn entry_path_is_unsafe_rejects_foreign_and_backslash_traversals() {
+        for unsafe_path in [
+            "",
+            "..",
+            "../escape.txt",
+            r"..\escape.txt",
+            r"a\..\..\escape.txt",
+            "/etc/passwd",
+            r"C:\Windows\System32\cmd.exe",
+            "C:relative.exe",
+            r"\\server\share\file.exe",
+            "//server/share/file.exe",
+            "bad\0name.txt",
+        ] {
+            assert!(
+                entry_path_is_unsafe(Path::new(unsafe_path)),
+                "expected unsafe path to be rejected: {unsafe_path:?}"
+            );
+        }
+        for safe_path in [
+            "README.txt",
+            "bin/app.exe",
+            "data/sample.json",
+            "a/b..c/file.txt",
+            "...",
+        ] {
+            assert!(
+                !entry_path_is_unsafe(Path::new(safe_path)),
+                "expected safe path to be accepted: {safe_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_bytes_rejects_archive_missing_manifest() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let body = b"orphan file without manifest";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "orphan.txt", body.as_slice())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let archive = zstd::stream::encode_all(&tar_bytes[..], 3).unwrap();
+        assert!(matches!(
+            ArchivePayload::from_bytes(&archive),
+            Err(ShunError::MissingEntry(p)) if p == Path::new(MANIFEST_PATH)
+        ));
+    }
+
+    #[test]
+    fn encode_tar_compresses_valid_tar_stream() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let body = b"worker-zero-check";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "check.txt", body.as_slice())
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let compressed = encode_tar(tar_bytes).unwrap();
+        assert!(!compressed.is_empty());
     }
 }
 

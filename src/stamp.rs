@@ -123,6 +123,11 @@ pub fn parse_tail(tail: &[u8; TRAILER_LEN], total_len: u64) -> Result<Trailer, S
     let mut sha256 = [0u8; 32];
     sha256.copy_from_slice(&t[32..64]);
     if len == 0 {
+        if offset != 0 {
+            return Err(format!(
+                "empty stamp container has non-zero offset {offset} — corrupt stamp"
+            ));
+        }
         // A GENERIC shell: no container exists, so there is nothing to
         // abut — the trailer simply occupies the final bytes.
         return Ok(Trailer {
@@ -131,7 +136,11 @@ pub fn parse_tail(tail: &[u8; TRAILER_LEN], total_len: u64) -> Result<Trailer, S
             sha256,
         });
     }
-    let end = offset.saturating_add(len);
+    let Some(end) = offset.checked_add(len) else {
+        return Err(format!(
+            "container [{offset}, +{len}) overflows file offset — corrupt stamp"
+        ));
+    };
     if end != total_len - TRAILER_LEN as u64 {
         return Err(format!(
             "container [{offset}, {end}) does not abut the trailer at {} — corrupt stamp",
@@ -235,13 +244,27 @@ impl ContainerIndex {
             let name = String::from_utf8_lossy(&header[..name_end]).into_owned();
             let size = parse_size(&header[124..136])
                 .map_err(|e| format!("container entry '{name}': {e}"))?;
-            let data = (pos + 512) as u64;
-            let padded = size.div_ceil(512) * 512;
-            if data + size > container.len() as u64 {
+            let data = (pos as u64)
+                .checked_add(512)
+                .ok_or_else(|| format!("container entry '{name}': offset overflow"))?;
+            let data_end = data
+                .checked_add(size)
+                .ok_or_else(|| format!("container entry '{name}': size overflow"))?;
+            if data_end > container.len() as u64 {
                 return Err(format!("container entry '{name}': truncated payload"));
             }
-            ranges.insert(name, (data, size));
-            pos = (data + padded) as usize;
+            let padded = size
+                .div_ceil(512)
+                .checked_mul(512)
+                .ok_or_else(|| format!("container entry '{name}': padding overflow"))?;
+            let next_pos = data
+                .checked_add(padded)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| format!("container entry '{name}': next offset overflow"))?;
+            if ranges.insert(name.clone(), (data, size)).is_some() {
+                return Err(format!("container entry '{name}': duplicate entry"));
+            }
+            pos = next_pos;
         }
         Ok(Self { ranges })
     }
@@ -253,8 +276,10 @@ impl ContainerIndex {
 
     /// Slice one entry out of `container`.
     pub fn data<'a>(&self, container: &'a [u8], name: &str) -> Option<&'a [u8]> {
-        self.range(name)
-            .map(|(off, len)| &container[off as usize..(off + len) as usize])
+        let (off, len) = self.range(name)?;
+        let start = usize::try_from(off).ok()?;
+        let end = usize::try_from(off.checked_add(len)?).ok()?;
+        container.get(start..end)
     }
 }
 
@@ -1013,6 +1038,49 @@ mod tests {
         trailer[24..32].copy_from_slice(&((container.len() as u64) + 5).to_le_bytes());
         exe.extend_from_slice(&trailer);
         assert!(parse_trailer(&exe).is_err());
+    }
+
+    #[test]
+    fn parse_tail_rejects_overflow_and_nonzero_empty_offset() {
+        // Overflowing offset + len must fail cleanly, never saturate into a false match.
+        let mut tail = Trailer::generic();
+        let total_len = 1024u64;
+        tail[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        tail[24..32].copy_from_slice(&16u64.to_le_bytes());
+        assert!(parse_tail(&tail, total_len).is_err());
+
+        // Zero-length container with non-zero offset is corrupt.
+        let mut bad_empty = Trailer::generic();
+        bad_empty[16..24].copy_from_slice(&64u64.to_le_bytes());
+        assert!(parse_tail(&bad_empty, total_len).is_err());
+    }
+
+    #[test]
+    fn container_index_rejects_overflow_duplicate_and_out_of_bounds_slice() {
+        // Craft a tar header claiming base-256 u64::MAX size (would overflow pos+512+padded).
+        let mut hostile = vec![0u8; 1024];
+        hostile[..4].copy_from_slice(b"a.cn");
+        hostile[257..262].copy_from_slice(b"ustar");
+        hostile[124] = 0x80; // GNU base-256 positive
+        for b in &mut hostile[125..136] {
+            *b = 0xff;
+        }
+        assert!(ContainerIndex::parse(&hostile).is_err());
+
+        // Duplicate entry names in a single container must fail.
+        let dup = pack_container(&[(entry::CONFIG, b"v1"), (entry::CONFIG, b"v2")]).unwrap();
+        assert!(ContainerIndex::parse(&dup).is_err());
+
+        // Slicing with a shorter container returns None instead of panicking.
+        let valid = pack_container(&[(entry::PAYLOAD, &[7u8; 700])]).unwrap();
+        let idx = ContainerIndex::parse(&valid).unwrap();
+        let (off, len) = idx.range(entry::PAYLOAD).unwrap();
+        assert_eq!(idx.data(&valid, entry::PAYLOAD), Some(&[7u8; 700][..]));
+        assert_eq!(
+            idx.data(&valid[..(off + len - 1) as usize], entry::PAYLOAD),
+            None
+        );
+        assert_eq!(idx.data(&valid[..off as usize], entry::PAYLOAD), None);
     }
 
     #[test]

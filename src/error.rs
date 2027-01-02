@@ -26,3 +26,28 @@ pub enum ShunError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_display_formats_all_variants() {
+        assert_eq!(
+            ShunError::Unsupported("flash").to_string(),
+            "unsupported on this platform: flash"
+        );
+        assert_eq!(
+            ShunError::Config("bad manifest".into()).to_string(),
+            "invalid configuration: bad manifest"
+        );
+        assert_eq!(
+            ShunError::MissingEntry(PathBuf::from("bin/app")).to_string(),
+            "payload entry not found: bin/app"
+        );
+        let io: ShunError = std::io::Error::new(std::io::ErrorKind::NotFound, "gone").into();
+        assert!(io.to_string().starts_with("io error: "));
+        let json: ShunError = serde_json::from_str::<u32>("bad").unwrap_err().into();
+        assert!(json.to_string().starts_with("json error: "));
+    }
+}

@@ -12,7 +12,7 @@
 //! [`fetch_verified`] additionally offers callers a digest gate for landing a
 //! downloaded release asset. Requires the `online` feature.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,6 +21,12 @@ use sha2::{Digest, Sha256};
 
 use crate::error::ShunError;
 use crate::flow::{FlowEvent, FlowLog, FlowPhase};
+use crate::payload::{HASH_CHUNK_SIZE, sha256_digest_hex};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum text marker size read by [`fetch_text`] (1 MiB).
+const MAX_FETCH_TEXT_BYTES: u64 = 1024 * 1024;
 
 /// The digest spelling [`fetch_verified`] accepts: exactly 64 lowercase
 /// hex characters (no `sha256:` label, no surrounding whitespace, no
@@ -79,6 +85,12 @@ pub fn fetch_verified(
             destination.display()
         )));
     }
+    if destination.is_dir() {
+        return Err(ShunError::Config(format!(
+            "destination {} is a directory, not a file",
+            destination.display()
+        )));
+    }
     if let Some(parent) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
         if !parent.is_dir() {
             return Err(ShunError::Config(format!(
@@ -117,7 +129,7 @@ pub fn fetch_verified(
 /// accepted one cannot pass unless the truncated bytes match the pinned hash.
 fn copy_hashing(mut reader: impl Read, out: &mut std::fs::File) -> Result<String, ShunError> {
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut buffer = vec![0u8; HASH_CHUNK_SIZE];
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -128,16 +140,7 @@ fn copy_hashing(mut reader: impl Read, out: &mut std::fs::File) -> Result<String
     }
     out.flush()?;
 
-    Ok(hex_lower(&hasher.finalize()))
-}
-
-/// Lowercase hex spelling of a digest.
-fn hex_lower(digest: &[u8]) -> String {
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    hex
+    Ok(sha256_digest_hex(&hasher.finalize()))
 }
 
 /// A temp file next to its destination, removed on drop unless persisted.
@@ -156,7 +159,10 @@ impl TempFile {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let dir = destination.parent().unwrap_or_else(|| Path::new(""));
+        let dir = destination
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         // The pid + counter pair keeps concurrent fetches into one
         // directory (a mirror pass, a test harness) from colliding.
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -193,10 +199,15 @@ impl TempFile {
 
     /// Atomically renames the verified temp file onto `destination`.
     fn persist_as(mut self, destination: &Path) -> Result<(), ShunError> {
-        // Close the handle before the rename (required on Windows). The path
-        // was opened once with create_new and is never reopened by pathname,
-        // so a directory attacker cannot swap in a symlink between opens.
-        let _ = self.file.take();
+        // Close the handle before the rename (required on Windows). Flush to
+        // disk first so a crash right after completion never leaves a
+        // zero-length target file.
+        let closed = self.file.take();
+        let sync_res = closed.as_ref().map_or(Ok(()), std::fs::File::sync_all);
+        drop(closed);
+        if let Err(err) = sync_res {
+            return Err(ShunError::Io(err));
+        }
         replace_verified(&self.path, destination)?;
         self.armed = false;
         Ok(())
@@ -241,18 +252,20 @@ fn replace_verified(source: &Path, destination: &Path) -> Result<(), std::io::Er
 
 impl Drop for TempFile {
     fn drop(&mut self) {
+        self.file.take();
         if self.armed {
             let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
-/// The module's shared agent: a short timeout on every request, so an
-/// unreachable mirror costs seconds instead of hanging the pass. Callers
-/// fetching the resolved URLs (version markers, artifacts) reuse it.
+/// The module's shared agent: bounded connect + request timeouts so an
+/// unreachable mirror costs seconds while slower links still finish.
+/// Callers fetching the resolved URLs (version markers, artifacts) reuse it.
 pub fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
         .build()
 }
 
@@ -263,6 +276,43 @@ pub struct ResolvedWatch {
     pub source: String,
     /// File name → absolute URL under the winning source.
     pub files: BTreeMap<String, String>,
+}
+
+/// Returns `true` when `base` carries an explicit `http://` or `https://`
+/// scheme, an authority (host), and no whitespace or control characters.
+fn is_valid_http_base(base: &str) -> bool {
+    let Some(rest) = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    !authority.is_empty() && !base.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Normalizes a declared update file name: trims surrounding whitespace,
+/// normalizes `\` to `/`, and rejects absolute paths, URL/query/fragment
+/// delimiters, control characters, or `..` traversal segments.
+fn normalize_update_file(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = normalized.trim_end_matches('/');
+    if stripped.is_empty()
+        || stripped.contains(['?', '#'])
+        || stripped
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        || stripped
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(stripped.to_string())
 }
 
 /// Probes the sources in order and resolves every declared file under
@@ -279,12 +329,16 @@ pub fn resolve(
     files: &[String],
     on_event: &mut dyn FnMut(FlowEvent),
 ) -> Option<ResolvedWatch> {
-    let files: Vec<String> = files
-        .iter()
-        .map(|file| file.trim().to_string())
-        .filter(|file| !file.is_empty())
-        .collect();
-    if files.is_empty() {
+    let mut seen_files = HashSet::new();
+    let mut normalized_files = Vec::with_capacity(files.len());
+    for file in files {
+        if let Some(clean) = normalize_update_file(file)
+            && seen_files.insert(clean.clone())
+        {
+            normalized_files.push(clean);
+        }
+    }
+    if normalized_files.is_empty() {
         return None;
     }
 
@@ -294,9 +348,17 @@ pub fn resolve(
         if base.is_empty() {
             continue;
         }
+        if !is_valid_http_base(base) {
+            skip(
+                on_event,
+                base,
+                "probe skipped: unsupported or malformed source URL",
+            );
+            continue;
+        }
 
         // The probe fetches the first file — update markers are tiny.
-        let probe_url = format!("{base}/{}", files[0]);
+        let probe_url = format!("{base}/{}", normalized_files[0]);
         on_event(FlowEvent::Progress {
             phase: FlowPhase::Download,
             step: format!("Checking {}", host_of(base)),
@@ -312,7 +374,7 @@ pub fn resolve(
                 });
                 return Some(ResolvedWatch {
                     source: base.to_string(),
-                    files: files
+                    files: normalized_files
                         .iter()
                         .map(|file| (file.clone(), format!("{base}/{file}")))
                         .collect(),
@@ -344,7 +406,7 @@ fn skip(on_event: &mut dyn FnMut(FlowEvent), base: &str, reason: &str) {
 }
 
 /// Fetches a small text file (e.g. a `latest` version marker) as a
-/// trimmed string.
+/// trimmed string, refusing responses larger than 1 MiB.
 pub fn fetch_text(url: &str) -> Result<String, ShunError> {
     let response = agent()
         .get(url)
@@ -356,17 +418,32 @@ pub fn fetch_text(url: &str) -> Result<String, ShunError> {
             response.status()
         )));
     }
+    let mut bytes = Vec::new();
     response
-        .into_string()
-        .map(|text| text.trim().to_string())
-        .map_err(|e| ShunError::Config(format!("fetch {url}: {e}")))
+        .into_reader()
+        .take(MAX_FETCH_TEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ShunError::Config(format!("fetch {url}: {e}")))?;
+    if bytes.len() as u64 > MAX_FETCH_TEXT_BYTES {
+        return Err(ShunError::Config(format!(
+            "fetch {url}: response exceeds {MAX_FETCH_TEXT_BYTES} bytes"
+        )));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|e| ShunError::Config(format!("fetch {url}: {e}")))?;
+    Ok(text.trim().to_string())
 }
 
 /// The host of a base URL: whatever sits between `://` and the first
-/// `/` (no url crate for one label).
+/// `/`, stripping any embedded `user:pass@` userinfo, `?query`, or
+/// `#fragment` so credentials never leak into progress steps.
 fn host_of(base: &str) -> &str {
     let rest = base.split_once("://").map(|(_, rest)| rest).unwrap_or(base);
-    rest.split('/').next().unwrap_or(rest)
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    }
 }
 
 #[cfg(test)]
@@ -381,5 +458,178 @@ mod tests {
         );
         assert_eq!(host_of("http://127.0.0.1:8080"), "127.0.0.1:8080");
         assert_eq!(host_of("127.0.0.1:8080"), "127.0.0.1:8080");
+        assert_eq!(
+            host_of("https://user:secret@mirror.example.test:8443/releases?token=1#top"),
+            "mirror.example.test:8443"
+        );
+        assert_eq!(
+            host_of("https://mirror.example.test?foo=bar"),
+            "mirror.example.test"
+        );
+    }
+
+    #[test]
+    fn valid_http_base_requires_http_scheme_and_host() {
+        assert!(is_valid_http_base("https://mirror.example.test/releases"));
+        assert!(is_valid_http_base("http://127.0.0.1:8080"));
+        assert!(!is_valid_http_base("mirror.example.test"));
+        assert!(!is_valid_http_base("ftp://mirror.example.test"));
+        assert!(!is_valid_http_base("file:///tmp/mirror"));
+        assert!(!is_valid_http_base("https://"));
+        assert!(!is_valid_http_base("https://mirror.example.test/a b"));
+        assert!(!is_valid_http_base("https://mirror.example.test\n"));
+    }
+
+    #[test]
+    fn normalize_update_file_accepts_relative_and_rejects_unsafe() {
+        assert_eq!(normalize_update_file("latest"), Some("latest".into()));
+        assert_eq!(
+            normalize_update_file("  releases/app.exe  "),
+            Some("releases/app.exe".into())
+        );
+        assert_eq!(
+            normalize_update_file(r"channel\stable\app.exe"),
+            Some("channel/stable/app.exe".into())
+        );
+        assert_eq!(normalize_update_file("latest/"), Some("latest".into()));
+
+        for bad in [
+            "",
+            "   ",
+            "/",
+            "/latest/",
+            r"\latest",
+            "..",
+            "../evil.exe",
+            "a/../../evil.exe",
+            "./latest",
+            "latest?foo=1",
+            "latest#frag",
+            "bad name.exe",
+            "bad\nname.exe",
+        ] {
+            assert_eq!(
+                normalize_update_file(bad),
+                None,
+                "expected invalid file name {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_skips_malformed_sources_deduplicates_and_filters_unsafe_files() {
+        fn serve_ok(body: &'static str) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+            });
+            format!("http://127.0.0.1:{port}")
+        }
+
+        let live = serve_ok("0.6.35\n");
+        let mut events = Vec::new();
+        let watch = resolve(
+            &[
+                "".into(),
+                "ftp://mirror.example.test".into(),
+                "not-a-url".into(),
+                format!("{live}/"),
+            ],
+            &[
+                " ../evil.exe ".into(),
+                "latest".into(),
+                " latest ".into(),
+                "releases/app.exe".into(),
+                "bad?x=1".into(),
+            ],
+            &mut |e| events.push(e),
+        )
+        .expect("valid mirror should win");
+
+        assert_eq!(watch.source, live);
+        assert_eq!(watch.files.len(), 2);
+        assert_eq!(watch.files["latest"], format!("{live}/latest"));
+        assert_eq!(
+            watch.files["releases/app.exe"],
+            format!("{live}/releases/app.exe")
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlowEvent::Log {
+                record: FlowLog::Warning { code, .. }
+            } if code == "update-source-skipped"
+        )));
+
+        assert!(resolve(&[live], &["../only-bad".into(), "".into()], &mut |_| {}).is_none());
+    }
+
+    #[test]
+    fn fetch_verified_rejects_existing_directory_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = fetch_verified(
+            "http://127.0.0.1:1/app.exe",
+            "72c28d6662f72028028c4d6d2794a595f3942eee51f7927a3052ded6c2f62cee",
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ShunError::Config(msg) if msg.contains("directory")));
+    }
+
+    #[test]
+    fn fetch_text_rejects_oversized_response() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let oversized_len = (MAX_FETCH_TEXT_BYTES as usize) + 1;
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(header.as_bytes()).is_err() {
+                return;
+            }
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < oversized_len {
+                let remain = oversized_len - sent;
+                let slice = &chunk[..remain.min(chunk.len())];
+                if stream.write_all(slice).is_err() {
+                    break;
+                }
+                sent += slice.len();
+            }
+        });
+        let err = fetch_text(&format!("http://127.0.0.1:{port}/latest")).unwrap_err();
+        assert!(matches!(err, ShunError::Config(msg) if msg.contains("exceeds")));
     }
 }

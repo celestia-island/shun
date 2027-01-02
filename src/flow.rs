@@ -121,3 +121,86 @@ pub trait Flow {
     /// Run the flow to completion, forwarding events to `on_event`.
     fn run(&self, on_event: &mut dyn FnMut(FlowEvent)) -> Result<(), crate::error::ShunError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_phase_defaults_to_prepare_and_uses_kebab_case_wire_names() {
+        assert_eq!(FlowPhase::default(), FlowPhase::Prepare);
+        assert_eq!(
+            serde_json::to_string(&FlowPhase::Prepare).unwrap(),
+            "\"prepare\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FlowPhase::Download).unwrap(),
+            "\"download\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FlowPhase::Extract).unwrap(),
+            "\"extract\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FlowPhase::Verify).unwrap(),
+            "\"verify\""
+        );
+        assert_eq!(
+            serde_json::to_string(&FlowPhase::Register).unwrap(),
+            "\"register\""
+        );
+        assert_eq!(
+            serde_json::from_str::<FlowPhase>("\"download\"").unwrap(),
+            FlowPhase::Download
+        );
+    }
+
+    #[test]
+    fn flow_log_script_classification_and_event_serialization() {
+        assert!(
+            !FlowLog::FileWrite {
+                path: PathBuf::from("a")
+            }
+            .is_script()
+        );
+        assert!(
+            !FlowLog::FileReuse {
+                path: PathBuf::from("a")
+            }
+            .is_script()
+        );
+        assert!(
+            !FlowLog::Warning {
+                code: "w".into(),
+                detail: "d".into(),
+            }
+            .is_script()
+        );
+        assert!(
+            FlowLog::ScriptBegin {
+                name: "check".into()
+            }
+            .is_script()
+        );
+        assert!(
+            FlowLog::ScriptLine {
+                name: "check".into(),
+                line: "ok".into(),
+            }
+            .is_script()
+        );
+        assert!(
+            FlowLog::CommandDone {
+                command: "echo hi".into(),
+            }
+            .is_script()
+        );
+
+        let ev = FlowEvent::Failed {
+            message: "boom".into(),
+        };
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("\"event\":\"failed\""));
+        assert!(json.contains("\"message\":\"boom\""));
+    }
+}

@@ -55,7 +55,7 @@ pub fn file_sha256_hex(path: &Path) -> Result<String, std::io::Error> {
 
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 64 * 1024];
+    let mut buffer = vec![0u8; crate::payload::HASH_CHUNK_SIZE];
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
@@ -63,12 +63,7 @@ pub fn file_sha256_hex(path: &Path) -> Result<String, std::io::Error> {
         }
         hasher.update(&buffer[..read]);
     }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push_str(&format!("{byte:02x}"));
-    }
-    Ok(hex)
+    Ok(crate::payload::sha256_digest_hex(&hasher.finalize()))
 }
 
 /// Writes `<artifact>.sha256` for an already-built artifact, hashing it
@@ -163,5 +158,17 @@ mod tests {
         std::fs::write(&artifact, b"shun sidecar fixture\nsigned").unwrap();
         let after = file_sha256_hex(&artifact).unwrap();
         assert_ne!(before, after);
+    }
+
+    #[test]
+    fn sidecar_path_handles_bare_and_multi_dot_names() {
+        assert_eq!(
+            sidecar_path(Path::new("installer")),
+            std::path::PathBuf::from("installer.sha256")
+        );
+        assert_eq!(
+            sidecar_path(Path::new("dist/app-1.2.3.tar.gz")),
+            std::path::PathBuf::from("dist/app-1.2.3.tar.gz.sha256")
+        );
     }
 }

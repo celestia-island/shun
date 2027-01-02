@@ -131,3 +131,46 @@ impl FlashTarget for LogicalDrives {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_device() -> FlashDevice {
+        FlashDevice {
+            id: "/dev/rdisk4".into(),
+            label: "USB Stick".into(),
+            size: 16 * 1024 * 1024 * 1024,
+            removable: true,
+        }
+    }
+
+    #[test]
+    fn flash_device_equality_and_clone_preserve_fields() {
+        let dev = sample_device();
+        assert_eq!(dev, dev.clone());
+        assert_ne!(
+            dev,
+            FlashDevice {
+                removable: false,
+                ..dev.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn logical_drives_write_is_explicitly_unsupported() {
+        let dev = sample_device();
+        let err = LogicalDrives
+            .write(&dev, Path::new("image.img"), &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, ShunError::Unsupported(_)));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn logical_drives_enumeration_is_unsupported_away_from_windows() {
+        let err = LogicalDrives.list_devices().unwrap_err();
+        assert!(matches!(err, ShunError::Unsupported(_)));
+    }
+}
